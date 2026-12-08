@@ -1,0 +1,129 @@
+#include "gate.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Consume a whole whitespace-delimited token, including an overlong one. */
+static bool token(FILE *file, char buffer[32]) {
+    int ch;
+    do {
+        ch = fgetc(file);
+    } while (ch != EOF && isspace(ch));
+    size_t length = 0;
+    while (ch != EOF && !isspace(ch)) {
+        if (length < 31) {
+            buffer[length] = (char)ch;
+        }
+        ++length;
+        ch = fgetc(file);
+    }
+    if (!length || length >= 32 || memchr(buffer, '\0', length)) {
+        return false;
+    }
+    buffer[length] = '\0';
+    return true;
+}
+
+static bool parse_number(const char *text, int64_t minimum, int64_t maximum,
+                         int64_t *value) {
+    char *end;
+    errno = 0;
+    long long parsed = strtoll(text, &end, 10);
+    if (errno || end == text || *end || parsed < minimum || parsed > maximum) {
+        return false;
+    }
+    *value = (int64_t)parsed;
+    return true;
+}
+
+bool word(FILE *file, const char *expected) {
+    char text[32];
+    return token(file, text) && strcmp(expected, text) == 0;
+}
+
+bool number(FILE *file, int64_t minimum, int64_t maximum, int64_t *value) {
+    char text[32];
+    return token(file, text) && parse_number(text, minimum, maximum, value);
+}
+
+bool at_end(FILE *file) {
+    int ch;
+    do {
+        ch = fgetc(file);
+    } while (ch != EOF && isspace(ch));
+    return ch == EOF && !ferror(file);
+}
+
+static bool read_tree(FILE *file, size_t features, Tree *tree) {
+    for (size_t i = 0; i < 3; ++i) {
+        int64_t feature, cutoff, missing_left;
+        if (!number(file, 0, (int64_t)features - 1, &feature) ||
+            !number(file, INT32_MIN, INT32_MAX, &cutoff) ||
+            !number(file, 0, 1, &missing_left)) {
+            return false;
+        }
+        tree->splits[i] = (Split){(size_t)feature, (int32_t)cutoff, missing_left != 0};
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        int64_t leaf;
+        if (!number(file, INT32_MIN, INT32_MAX, &leaf)) {
+            return false;
+        }
+        tree->leaves[i] = (int32_t)leaf;
+    }
+    return true;
+}
+
+bool read_model(FILE *file, Model *model) {
+    int64_t features, count, bias;
+    if (!word(file, "model") || !number(file, 1, MAX_FEATURES, &features) ||
+        !number(file, 0, MAX_TREES, &count) ||
+        !number(file, -(INT64_C(1) << 55), INT64_C(1) << 55, &bias)) {
+        return false;
+    }
+    Tree *trees = count ? calloc((size_t)count, sizeof(*trees)) : NULL;
+    if (count && !trees) {
+        return false;
+    }
+    *model = (Model){(size_t)features, (size_t)count, bias, trees};
+    for (size_t i = 0; i < model->count; ++i) {
+        if (!read_tree(file, model->features, &model->trees[i])) {
+            return false;
+        }
+    }
+    return at_end(file);
+}
+
+bool read_batch(FILE *file, Batch *batch) {
+    int64_t count;
+    if (!word(file, "batch") || !number(file, 0, INT64_MAX, &batch->id) ||
+        !number(file, INT64_MIN, INT64_MAX, &batch->reject_below) ||
+        !number(file, INT64_MIN, INT64_MAX, &batch->release_at) ||
+        !number(file, 0, MAX_ROWS, &count) || batch->reject_below >= batch->release_at) {
+        return false;
+    }
+    batch->count = (size_t)count;
+    return true;
+}
+
+bool read_row(FILE *file, size_t features, Row *row) {
+    int64_t audit;
+    if (!number(file, 0, INT64_MAX, &row->id) || !number(file, 0, 1, &audit)) {
+        return false;
+    }
+    row->audit = audit != 0;
+    for (size_t i = 0; i < features; ++i) {
+        char text[32];
+        if (!token(file, text)) {
+            return false;
+        }
+        if (!strcmp(text, "?")) {
+            row->values[i] = MISSING;
+        } else if (!parse_number(text, INT32_MIN, INT32_MAX, &row->values[i])) {
+            return false;
+        }
+    }
+    return true;
+}
