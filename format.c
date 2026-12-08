@@ -73,7 +73,64 @@ static bool read_tree(FILE *file, size_t features, Tree *tree) {
         }
         tree->leaves[i] = (int32_t)leaf;
     }
+    tree->weight = 1;
     return true;
+}
+
+/* Every field in the same order for both equality and sorting. */
+static int compare_trees(const void *left, const void *right) {
+    const Tree *a = left, *b = right;
+    for (size_t i = 0; i < 3; ++i) {
+        if (a->splits[i].feature != b->splits[i].feature) {
+            return a->splits[i].feature < b->splits[i].feature ? -1 : 1;
+        }
+        if (a->splits[i].cutoff != b->splits[i].cutoff) {
+            return a->splits[i].cutoff < b->splits[i].cutoff ? -1 : 1;
+        }
+        if (a->splits[i].missing_left != b->splits[i].missing_left) {
+            return a->splits[i].missing_left ? 1 : -1;
+        }
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (a->leaves[i] != b->leaves[i]) {
+            return a->leaves[i] < b->leaves[i] ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+static bool same_tree(const Tree *a, const Tree *b) {
+    return compare_trees(a, b) == 0;
+}
+
+static bool constant_tree(const Tree *tree) {
+    return tree->leaves[1] == tree->leaves[0] &&
+           tree->leaves[2] == tree->leaves[0] &&
+           tree->leaves[3] == tree->leaves[0];
+}
+
+/* Fold equal trees into one weighted tree and constant leaves into the bias. */
+static void condense(Model *model) {
+    if (model->count > 1) {
+        qsort(model->trees, model->count, sizeof(*model->trees), compare_trees);
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < model->count;) {
+        size_t end = i + 1;
+        while (end < model->count && same_tree(&model->trees[i], &model->trees[end])) {
+            ++end;
+        }
+        uint32_t weight = (uint32_t)(end - i);
+        if (constant_tree(&model->trees[i])) {
+            model->bias += (int64_t)model->trees[i].leaves[0] * (int64_t)weight;
+        } else {
+            model->trees[kept] = model->trees[i];
+            model->trees[kept].weight = weight;
+            ++kept;
+        }
+        i = end;
+    }
+    model->count = kept;
 }
 
 bool read_model(FILE *file, Model *model) {
@@ -93,6 +150,7 @@ bool read_model(FILE *file, Model *model) {
             return false;
         }
     }
+    condense(model);
     return at_end(file);
 }
 

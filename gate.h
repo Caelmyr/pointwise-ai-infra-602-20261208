@@ -20,6 +20,7 @@ typedef struct {
 typedef struct {
     Split splits[3];
     int32_t leaves[4];
+    uint32_t weight;
 } Tree;
 
 typedef struct {
